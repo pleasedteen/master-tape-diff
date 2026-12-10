@@ -25,6 +25,8 @@ int main(int argc, char** argv) {
     }
     const ReelInfo& info = reel.info();
     std::printf("file      : %s\n", reel.path().c_str());
+    std::printf("format    : %s\n", reel.is_archive() ? "ARCM split-file archive directory"
+                                                      : "ACR1 single reel");
     std::printf("bytes     : %llu\n", (unsigned long long)info.file_bytes);
     std::printf("rate      : %u Hz, mono %u-bit\n", info.sample_rate_hz, unsigned(info.bits_per_sample));
     std::printf("samples   : %llu\n", (unsigned long long)info.total_samples);
@@ -35,14 +37,25 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < info.segments.size(); ++i) {
         const Segment& s = info.segments[i];
         bool ok = reel.segment_readable(i);
-        std::printf("  [%zu] %-16s timeline [%llu,%llu) samples %llu  file [%llu,+%llu)  %s\n",
-                    i, s.id_display.c_str(),
-                    (unsigned long long)s.timeline_start,
-                    (unsigned long long)s.timeline_end(),
-                    (unsigned long long)s.sample_count,
-                    (unsigned long long)s.file_offset,
-                    (unsigned long long)s.file_bytes,
-                    ok ? "readable" : "UNREADABLE");
+        if (reel.is_archive()) {
+            std::printf("  [%zu] %-16s timeline [%llu,%llu) samples %llu  piece %-16s %s%s\n",
+                        i, s.id_display.c_str(),
+                        (unsigned long long)s.timeline_start,
+                        (unsigned long long)s.timeline_end(),
+                        (unsigned long long)s.sample_count,
+                        reel.segment_piece_name(i).c_str(),
+                        ok ? "readable" : "UNREADABLE",
+                        reel.segment_recovered(i) ? " (recovered via parity)" : "");
+        } else {
+            std::printf("  [%zu] %-16s timeline [%llu,%llu) samples %llu  file [%llu,+%llu)  %s\n",
+                        i, s.id_display.c_str(),
+                        (unsigned long long)s.timeline_start,
+                        (unsigned long long)s.timeline_end(),
+                        (unsigned long long)s.sample_count,
+                        (unsigned long long)s.file_offset,
+                        (unsigned long long)s.file_bytes,
+                        ok ? "readable" : "UNREADABLE");
+        }
         if (!ok) {
             std::printf("        reason: %s\n", reel.segment_problem(i).c_str());
             ++bad;

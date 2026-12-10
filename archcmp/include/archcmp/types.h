@@ -84,11 +84,20 @@ struct Segment {
     std::string id_display;  // printable form (non-printables as \xNN)
     u64 timeline_start = 0;
     u64 sample_count   = 0;   // restored samples
-    u64 file_offset    = 0;   // payload offset
-    u64 file_bytes     = 0;   // payload size
+    u64 file_offset    = 0;   // payload offset (ACR1 file) / 0 for archive pieces
+    u64 file_bytes     = 0;   // payload size (ACR1) / raw PCM bytes (archive)
     u32 payload_crc32  = 0;
     u32 sound_crc32    = 0;
     u32 flags          = 0;
+
+    // Split-file archive (ARCM) backing.  When archive_raw is true the segment
+    // is one raw little-endian i16 PCM file `archive_name` inside the directory
+    // passed to Reel::open(); payload_crc32/sound_crc32 are both the CRC over
+    // that raw byte stream.  archive_recovered is set when the piece was
+    // reconstructed from the XOR parity after damage.
+    bool archive_raw = false;
+    bool archive_recovered = false;
+    std::string archive_name;
 
     u64 timeline_end() const { return timeline_start + sample_count; }
 };
@@ -160,11 +169,19 @@ public:
     Status close();
     bool   is_open() const { return info_.total_samples != 0; }
 
+    // A path that is a directory is opened as a split-file archive (ARCM, see
+    // archcmp/archive.h); a regular file is opened as the classic ACR1 reel.
+    bool is_archive() const { return archive_mode_; }
+
     const ReelInfo& info() const { return info_; }
     const std::string& path() const { return path_; }
 
     bool segment_readable(size_t index) const;
     const std::string& segment_problem(size_t index) const;
+
+    // Archive-only runtime verdicts (false / empty for ACR1 reels).
+    bool segment_recovered(size_t index) const;
+    const std::string& segment_piece_name(size_t index) const;
 
     // Reads `count` restored samples starting at absolute position `pos`.
     // The span must stay inside one readable segment (use read_range /
@@ -192,6 +209,19 @@ private:
         u8 block_kind = 0;
         bool at_header = true;
     };
+    // One open raw PCM piece per archive segment (archive mode only).  A
+    // recovered segment owns an anonymous temporary FILE containing the
+    // reconstructed bytes.
+    struct RawPiece {
+        std::FILE* f = nullptr;
+        u64 bytes = 0;
+        bool recovered = false;
+    };
+
+    Status open_acr_file(const std::string& path, std::string* err);
+    Status open_archive(const std::string& dir, std::string* err);
+    Status decode_raw_span(size_t index, u64 begin_in_seg, u64 count,
+                           i16* out) const;
 
     std::string path_;
     std::FILE* file_ = nullptr;
@@ -200,6 +230,9 @@ private:
     std::vector<std::vector<Mark>> marks_;         // sparse block index
     std::unique_ptr<detail::Reader> reader_;
     mutable Cursor cursor_;
+
+    bool archive_mode_ = false;
+    std::vector<RawPiece> raw_pieces_;             // indexed by segment
 
     std::string verify_payload(size_t index, u64 file_size);
     size_t find_segment(u64 pos) const;

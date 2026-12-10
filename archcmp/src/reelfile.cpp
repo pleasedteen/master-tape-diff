@@ -14,6 +14,7 @@
 //   headers.  Per-sample records cost 9 bits of index per 65536 samples,
 //   which is negligible and bounded.
 #include "archcmp/types.h"
+#include "archcmp/archive.h"
 
 #include "crc32.h"
 #include "reader.h"
@@ -22,6 +23,7 @@
 #include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace archcmp {
 
@@ -91,6 +93,95 @@ void sound_crc_feed(u32& crc, const i16* s, size_t n) {
     }
 }
 
+constexpr size_t kArchiveIoBlock = 65536;
+
+// Verifies one archive member against its manifest length and CRC.  A size
+// disagreement (truncation or extension) is reported before CRC.
+bool check_archive_member(const std::string& path, u64 expect_bytes, u32 expect_crc,
+                          u64& actual_size, u32& actual_crc, std::string& reason) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        reason = "missing file";
+        return false;
+    }
+    actual_size = u64(st.st_size);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        reason = "cannot open file";
+        return false;
+    }
+    std::vector<u8> buf(kArchiveIoBlock);
+    u32 crc = 0xFFFFFFFFu;
+    size_t got;
+    while ((got = std::fread(buf.data(), 1, buf.size(), f)) > 0)
+        crc = crc32_update(crc, buf.data(), got);
+    bool read_err = std::ferror(f) != 0;
+    std::fclose(f);
+    actual_crc = crc ^ 0xFFFFFFFFu;
+    if (read_err) {
+        reason = "read error";
+        return false;
+    }
+    if (actual_size != expect_bytes) {
+        reason = "length " + std::to_string(actual_size) + " != manifest " +
+                 std::to_string(expect_bytes) + " (truncated or extended)";
+        return false;
+    }
+    if (actual_crc != expect_crc) {
+        reason = "CRC32 mismatch (payload checksum failed)";
+        return false;
+    }
+    reason.clear();
+    return true;
+}
+
+// Reconstructs piece `bad` (its expected byte length) by XOR of the parity
+// shard and every verified good piece, streaming in fixed blocks.  The parity
+// equation uses implicit zero padding for pieces shorter than the block span.
+// Writes the reconstructed bytes to `out` (rewound/closed by caller).
+bool xor_reconstruct_piece(const ArchiveManifest& man, size_t bad,
+                           const std::vector<std::FILE*>& good, std::FILE* parity,
+                           std::FILE* out) {
+    std::vector<u8> acc(kArchiveIoBlock), blk(kArchiveIoBlock);
+    const u64 want_total = man.pieces[bad].bytes;
+    u64 off = 0;
+    while (off < want_total) {
+        size_t want = size_t(std::min<u64>(kArchiveIoBlock, want_total - off));
+        std::memset(acc.data(), 0, want);
+        if (std::fseek(parity, long(off), SEEK_SET) != 0) return false;
+        if (std::fread(acc.data(), 1, want, parity) != want) return false;
+        for (size_t j = 0; j < man.pieces.size(); ++j) {
+            if (j == bad || !good[j]) continue;
+            u64 lb = man.pieces[j].bytes;
+            if (off >= lb) continue;  // shorter piece contributes zero here
+            size_t avail = size_t(std::min<u64>(want, lb - off));
+            if (std::fseek(good[j], long(off), SEEK_SET) != 0) return false;
+            if (std::fread(blk.data(), 1, avail, good[j]) != avail) return false;
+            for (size_t k = 0; k < avail; ++k) acc[k] ^= blk[k];
+        }
+        if (std::fwrite(acc.data(), 1, want, out) != want) return false;
+        off += want;
+    }
+    return std::fflush(out) == 0;
+}
+
+// Streams the CRC and size of an open FILE from its current start.
+bool crc_of_open_file(std::FILE* f, u64& size_out, u32& crc_out) {
+    if (std::fseek(f, 0, SEEK_SET) != 0) return false;
+    std::vector<u8> buf(kArchiveIoBlock);
+    u32 crc = 0xFFFFFFFFu;
+    u64 n = 0;
+    size_t got;
+    while ((got = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+        crc = crc32_update(crc, buf.data(), got);
+        n += got;
+    }
+    if (std::ferror(f)) return false;
+    size_out = n;
+    crc_out = crc ^ 0xFFFFFFFFu;
+    return true;
+}
+
 }  // namespace
 
 const char* status_name(Status s) {
@@ -124,6 +215,16 @@ Reel::~Reel() { close(); }
 Status Reel::open(const std::string& path, std::string* err) {
     close();
     if (err) err->clear();
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (err) *err = "cannot open " + path;
+        return Status::IoError;
+    }
+    if (S_ISDIR(st.st_mode)) return open_archive(path, err);
+    return open_acr_file(path, err);
+}
+
+Status Reel::open_acr_file(const std::string& path, std::string* err) {
     path_ = path;
 
     file_ = std::fopen(path.c_str(), "rb");
@@ -314,10 +415,239 @@ Status Reel::close() {
         std::fclose(file_);
         file_ = nullptr;
     }
+    for (RawPiece& rp : raw_pieces_)
+        if (rp.f) std::fclose(rp.f);
+    raw_pieces_.clear();
+    archive_mode_ = false;
     info_ = ReelInfo{};
     problems_.clear();
     marks_.clear();
     cursor_ = Cursor{};
+    path_.clear();
+    return Status::Ok;
+}
+
+// ---------------------------------------------------------------------------
+// Split-file archive (ARCM) open with single-piece XOR recovery
+// ---------------------------------------------------------------------------
+
+Status Reel::open_archive(const std::string& dir, std::string* err) {
+    path_ = dir;
+    ArchiveManifest man;
+    Status st = read_archive_manifest(dir, man, err);
+    if (st != Status::Ok) {
+        close();
+        return st;
+    }
+
+    ReelInfo info;
+    info.file_bytes = 0;
+    info.total_samples = man.total_samples;
+    info.sample_rate_hz = man.sample_rate_hz;
+    info.channels = man.channels;
+    info.bits_per_sample = man.bits_per_sample;
+    info.header_bytes = 0;
+    info.dir_offset = 0;
+    info.dir_bytes = 0;
+    info.data_offset = 0;
+    info.data_bytes = 0;
+
+    const size_t n = man.pieces.size();
+    info.segments.reserve(n);
+    u64 chain = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const ArchiveManifest::Piece& p = man.pieces[i];
+        if (p.timeline_start != chain) {
+            if (err) *err = "archive piece chain gap at piece " + std::to_string(i);
+            close();
+            return Status::FormatError;
+        }
+        chain += p.sample_count;
+        Segment s;
+        s.id.assign(p.id.data(), p.id.size());
+        s.id_display = escape_id(s.id);
+        s.timeline_start = p.timeline_start;
+        s.sample_count = p.sample_count;
+        s.file_offset = 0;
+        s.file_bytes = p.bytes;
+        s.payload_crc32 = p.crc32;
+        s.sound_crc32 = p.crc32;  // raw LE i16 IS the restored sample stream
+        s.flags = 0;
+        s.archive_raw = true;
+        s.archive_name = p.name;
+        info.data_bytes += p.bytes;
+        info.segments.push_back(std::move(s));
+    }
+    if (chain != man.total_samples) {
+        if (err) *err = "archive chain does not reach total_samples";
+        close();
+        return Status::FormatError;
+    }
+
+    // Total bytes of the delivered set (pieces + parity + manifest) for info.
+    for (const ArchiveManifest::Piece& p : man.pieces) {
+        struct stat ps {};
+        if (::stat((dir + "/" + p.name).c_str(), &ps) == 0) info.file_bytes += u64(ps.st_size);
+    }
+    {
+        struct stat ps {};
+        if (::stat((dir + "/" + man.parity_name).c_str(), &ps) == 0)
+            info.file_bytes += u64(ps.st_size);
+        if (::stat((dir + "/" + kArchiveManifestName).c_str(), &ps) == 0)
+            info.file_bytes += u64(ps.st_size);
+    }
+
+    info_ = std::move(info);
+    archive_mode_ = true;
+    problems_.assign(n, std::string());
+    marks_.assign(n, std::vector<Mark>());
+    raw_pieces_.assign(n, RawPiece{});
+
+    const std::string parity_path = dir + "/" + man.parity_name;
+    u64 parity_size = 0;
+    u32 parity_crc = 0;
+    std::string parity_reason;
+    const bool parity_ok = check_archive_member(parity_path, man.parity_bytes,
+                                                man.parity_crc32, parity_size,
+                                                parity_crc, parity_reason);
+
+    std::vector<bool> good(n, false);
+    std::vector<std::string> reasons(n);
+    for (size_t i = 0; i < n; ++i) {
+        const ArchiveManifest::Piece& p = man.pieces[i];
+        u64 actual_size = 0;
+        u32 actual_crc = 0;
+        good[i] = check_archive_member(dir + "/" + p.name, p.bytes, p.crc32,
+                                       actual_size, actual_crc, reasons[i]);
+    }
+    std::vector<size_t> bad;
+    for (size_t i = 0; i < n; ++i)
+        if (!good[i]) bad.push_back(i);
+
+    auto open_piece = [&](size_t i) -> std::FILE* {
+        return std::fopen((dir + "/" + man.pieces[i].name).c_str(), "rb");
+    };
+
+    if (bad.empty()) {
+        // All sound files intact: trust them directly.
+        for (size_t i = 0; i < n; ++i) {
+            raw_pieces_[i].f = open_piece(i);
+            raw_pieces_[i].bytes = man.pieces[i].bytes;
+            if (!raw_pieces_[i].f) problems_[i] = "cannot open piece file";
+        }
+        return Status::Ok;
+    }
+
+    if (bad.size() == 1 && parity_ok) {
+        // Exactly one damaged sound file and a usable parity: reconstruct it
+        // from the parity plus every intact piece, then authenticate the
+        // result against the manifest CRC.
+        const size_t bi = bad[0];
+        std::vector<std::FILE*> handles(n, nullptr);
+        bool sources_ok = true;
+        for (size_t j = 0; j < n; ++j) {
+            if (j == bi) continue;
+            handles[j] = open_piece(j);
+            if (!handles[j]) sources_ok = false;
+        }
+        std::FILE* parity_f = std::fopen(parity_path.c_str(), "rb");
+        std::FILE* recovered = std::tmpfile();
+        if (!sources_ok || !parity_f || !recovered) {
+            if (err) *err = "archive recovery could not open all source files";
+            for (std::FILE* h : handles) if (h) std::fclose(h);
+            if (parity_f) std::fclose(parity_f);
+            if (recovered) std::fclose(recovered);
+            problems_[bi] = "single-piece recovery failed: an intact source is unreadable";
+            return Status::Ok;  // open still succeeds; segment is unreadable
+        }
+        bool rebuilt = xor_reconstruct_piece(man, bi, handles, parity_f, recovered);
+        u64 rec_size = 0;
+        u32 rec_crc = 0;
+        bool authenticated = rebuilt && crc_of_open_file(recovered, rec_size, rec_crc) &&
+                              rec_size == man.pieces[bi].bytes &&
+                              rec_crc == man.pieces[bi].crc32;
+        std::fclose(parity_f);
+        for (size_t j = 0; j < n; ++j) {
+            if (j == bi) continue;
+            if (authenticated) {
+                raw_pieces_[j].f = handles[j];  // transferred to Reel::close()
+                raw_pieces_[j].bytes = man.pieces[j].bytes;
+            } else if (handles[j]) {
+                std::fclose(handles[j]);
+            }
+        }
+        if (authenticated) {
+            raw_pieces_[bi].f = recovered;  // anonymous temp holds reconstruction
+            raw_pieces_[bi].bytes = man.pieces[bi].bytes;
+            raw_pieces_[bi].recovered = true;
+            info_.segments[bi].archive_recovered = true;
+            problems_[bi].clear();
+        } else {
+            std::fclose(recovered);
+            problems_[bi] = "piece " + man.pieces[bi].name + " damaged (" +
+                            reasons[bi] + "); XOR reconstruction failed CRC";
+        }
+        return Status::Ok;
+    }
+
+    // Two or more damaged pieces (or one damaged piece with unusable parity):
+    // the single parity cannot restore the loss.  Trust only intact pieces and
+    // mark every damaged timeline span unreadable for the comparator.
+    for (size_t i = 0; i < n; ++i) {
+        if (good[i]) {
+            raw_pieces_[i].f = open_piece(i);
+            raw_pieces_[i].bytes = man.pieces[i].bytes;
+            if (!raw_pieces_[i].f) problems_[i] = "cannot open piece file";
+        } else if (bad.size() >= 2) {
+            problems_[i] = std::to_string(bad.size()) +
+                           " archive pieces failed verification; one XOR parity "
+                           "shard restores at most one piece, so this span is not "
+                           "recovered (" + reasons[i] + ")";
+        } else {
+            problems_[i] = "piece damaged and parity unusable (" + parity_reason +
+                           "); cannot recover (" + reasons[i] + ")";
+        }
+    }
+    return Status::Ok;
+}
+
+bool Reel::segment_recovered(size_t index) const {
+    return index < info_.segments.size() && info_.segments[index].archive_recovered;
+}
+
+const std::string& Reel::segment_piece_name(size_t index) const {
+    static const std::string kEmpty;
+    if (index >= info_.segments.size()) return kEmpty;
+    return info_.segments[index].archive_name;
+}
+
+// Raw PCM piece decode: the piece file is exactly the segment's restored
+// samples serialized as little-endian i16, so a span is a straight byte read.
+Status Reel::decode_raw_span(size_t index, u64 begin_in_seg, u64 count,
+                            i16* out) const {
+    const Segment& s = info_.segments[index];
+    if (begin_in_seg > s.sample_count || count > s.sample_count - begin_in_seg)
+        return Status::BadArgument;
+    if (count == 0) return Status::Ok;
+    const RawPiece& rp = raw_pieces_[index];
+    if (!rp.f) return Status::FormatError;
+
+    const u64 byte_off = begin_in_seg * 2;
+    const size_t need = size_t(count) * 2;
+    if (std::fseek(rp.f, long(byte_off), SEEK_SET) != 0) return Status::IoError;
+    if (little_endian_host()) {
+        if (std::fread(out, 1, need, rp.f) != need) return Status::IoError;
+        return Status::Ok;
+    }
+    std::vector<u8> tmp(1024);
+    size_t got_total = 0;
+    while (got_total < need) {
+        size_t chunk = std::min(need - got_total, tmp.size());
+        if (std::fread(tmp.data(), 1, chunk, rp.f) != chunk) return Status::IoError;
+        for (size_t k = 0; k < chunk / 2; ++k)
+            out[got_total / 2 + k] = rdi16(&tmp[k * 2]);
+        got_total += chunk;
+    }
     return Status::Ok;
 }
 
@@ -398,6 +728,8 @@ Status Reel::decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) co
     if (begin_in_seg > s.sample_count || count > s.sample_count - begin_in_seg)
         return Status::BadArgument;
     if (count == 0) return Status::Ok;
+    if (archive_mode_ && s.archive_raw)
+        return decode_raw_span(index, begin_in_seg, count, out);
 
     detail::Reader& rd = *reader_;
     if (!seek_cursor(index, begin_in_seg, false)) {
@@ -455,7 +787,7 @@ Status Reel::decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) co
 
 Status Reel::read_samples(u64 pos, u64 count, i16* out, std::string* err) const {
     if (err) err->clear();
-    if (!file_ || !out) {
+    if (!is_open() || !out) {
         if (err) *err = "reel not open or null output";
         return Status::BadArgument;
     }
@@ -481,7 +813,7 @@ Status Reel::read_samples(u64 pos, u64 count, i16* out, std::string* err) const 
 
 Status Reel::read_range(u64 begin, u64 end, i16* out, std::string* err) const {
     if (err) err->clear();
-    if (!file_ || !out) {
+    if (!is_open() || !out) {
         if (err) *err = "reel not open or null output";
         return Status::BadArgument;
     }
@@ -513,7 +845,7 @@ Status Reel::read_range(u64 begin, u64 end, i16* out, std::string* err) const {
 Status read_segment(const Reel& reel, size_t index, u64 begin_in_seg, u64 count,
                     i16* out, std::string* err) {
     if (err) err->clear();
-    if (!reel.file_ || index >= reel.info_.segments.size() || !out) {
+    if (!reel.is_open() || index >= reel.info_.segments.size() || !out) {
         if (err) *err = "bad segment index or null output";
         return Status::BadArgument;
     }

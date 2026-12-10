@@ -1,0 +1,5 @@
+/build/
+/demo/out/
+/demo/archive-out/
+*.o
+*.a

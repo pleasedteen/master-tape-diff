@@ -136,3 +136,99 @@ Notation independence follows because comparison happens on restored
 samples: in the demo pair, segment B is per-sample literal in the left reel
 but a different layout with long silence runs in the right reel, and the
 comparison still reports only the audio differences.
+
+## Split-file archive (`ARCM`)
+
+A split archive is a **directory** that delivers the same reel as a set of
+plain sound files, one per timeline segment, plus recovery material.
+`Reel::open()` accepts either an `ACR1` file or an `ARCM` directory and
+presents the identical `Reel` interface: segment numbers are piece indices in
+timeline order, segment boundaries and absolute sample positions are
+unchanged, and all comparison / random-access code works on both.
+
+```
+<archive-dir>/
+  manifest.arcm        # trusted catalogue + CRC (binary, trailing CRC32)
+  piece_0000.pcm       # raw little-endian mono int16 samples of segment 0
+  piece_0001.pcm       # segment 1 ...
+  ...
+  parity.pcm           # byte-wise XOR parity of all piece files
+```
+
+Every `piece_K.pcm` is exactly the segment's restored sample stream as
+serialized LE `i16` (`bytes == sample_count * 2`); there is no block
+framing.  Piece names are flat and listed by the manifest; the canonical
+delivery uses `piece_%04u.pcm`.
+
+### Manifest (`manifest.arcm`)
+
+All integers little-endian.  The file is a body followed by a trailing
+`u32 manifest_crc32` = CRC-32/IEEE over the body bytes (the same checksum
+convention as the container).  Layout:
+
+| offset | size | field |
+|--------|------|-------|
+| 0 | 4 | magic `ARCM` (`41 52 43 4D`) |
+| 4 | 4 | version = 1 |
+| 8 | 8 | `total_samples` |
+| 16 | 4 | `sample_rate_hz` |
+| 20 | 2 | `channels` = 1 |
+| 22 | 2 | `bits_per_sample` = 16 |
+| 24 | 4 | `piece_count` P |
+| 28 | 4 | `recovery_kind` = 1 (single byte-XOR parity) |
+| 32 | 8 | `parity_bytes` (== largest piece `bytes`) |
+| 40 | 4 | `parity_crc32` over `parity.pcm` |
+| 44 | 4 | `parity_name_len`, then that many name bytes (`parity.pcm`) |
+| — | — | P piece records, each: |
+
+Piece record:
+
+| size | field |
+|------|-------|
+| 16 | `seg_id` opaque tag (NUL-padded), echoed as `Segment.id` |
+| 8 | `timeline_start` |
+| 8 | `sample_count` |
+| 8 | `bytes` (= `sample_count * 2`) |
+| 4 | `crc32` over the raw piece bytes (also the restored-sound CRC) |
+| 4 | `name_len`, then `name_len` bytes of flat file name |
+
+Piece records are in timeline order and tile `[0, total_samples)`.  Names are
+restricted to flat file names (no `/`, `\`, control chars or `..`).  A bad
+manifest magic/CRC/chain fails `open()` at container level; damage confined
+to piece/parity files only costs the affected segment(s).
+
+### Parity and recovery
+
+`parity.pcm` is the block-wise (64 KiB) XOR of all piece byte streams, with
+shorter pieces treated as zero-padded to the largest length:
+
+```
+parity[k] = piece_0[k] XOR piece_1[k] XOR ... XOR piece_{P-1}[k]
+```
+
+A piece is **good** iff its actual size equals the manifest `bytes` (so a
+truncated file fails even before CRC) and its CRC-32 matches.
+
+* Exactly one bad piece and a good parity + all other pieces: the bad piece
+  is reconstructed streaming through small buffers by XOR of the parity and
+  every intact piece into an anonymous temporary file, then authenticated
+  against the manifest CRC.  On success the segment is readable and flagged
+  recovered; the archive alone reads back all original audio through the
+  normal `read_samples` / `read_range` path.  If the bad member is the parity
+  itself, all pieces are good and no recovery is needed.
+* Two or more bad pieces (or one bad piece with an unusable parity): the
+  single parity cannot restore two unknowns.  Only intact pieces are opened;
+  every damaged segment is marked unreadable with a reason, and the
+  comparator reports exactly those timeline spans
+  (`only-left-unreadable` / `only-right-unreadable` / `both-unreadable`),
+  merged across adjacent pieces and clipped correctly for selections.
+
+### Reference size / memory point
+
+For 32 Mi arbitrary 16-bit samples delivered at 4 Mi samples per piece:
+P = 8 pieces of 4 Mi samples = 8 MiB each (64 MiB audio), plus one 8 MiB
+parity and a ~0.5 KiB manifest: the whole set is **75,498,030 bytes
+(72.001 MiB)**, under the 74 MiB budget.  The audit process streams all
+verification / recovery / comparison through ≤ 64 KiB blocks and two
+32768-sample comparison windows; measured peak RSS is ≈ 2.6 MiB, far under
+the 48 MiB limit (`demo/run_archive.sh` enforces both numbers).
