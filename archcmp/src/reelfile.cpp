@@ -132,6 +132,7 @@ Status Reel::open(const std::string& path, std::string* err) {
         return Status::IoError;
     }
     reader_ = std::make_unique<detail::Reader>(file_);
+    lit_reader_ = std::make_unique<detail::Reader>(file_);
     cursor_ = Cursor{};
 
     struct stat st {};
@@ -254,7 +255,6 @@ std::string Reel::verify_payload(size_t index, u64 file_size) {
 
     u8 bh[5];
     i16 chunk[32768];
-    u8 zeros[1024] = {0};
 
     while (produced < s.sample_count) {
         if (produced >= next_mark) {
@@ -289,12 +289,8 @@ std::string Reel::verify_payload(size_t index, u64 file_size) {
             }
             block_off += need;
         } else {
-            u64 left = u64(n) * 2;
-            while (left) {
-                size_t take = size_t(left < sizeof zeros ? left : sizeof zeros);
-                sound_crc = crc32_update(sound_crc, zeros, take);
-                left -= take;
-            }
+            // Silence restores n zero samples, independent of block length.
+            sound_crc = crc32_advance_zeros(sound_crc, u64(n) * 2);
         }
         produced += n;
     }
@@ -309,6 +305,7 @@ std::string Reel::verify_payload(size_t index, u64 file_size) {
 }
 
 Status Reel::close() {
+    lit_reader_.reset();
     reader_.reset();
     if (file_) {
         std::fclose(file_);
@@ -355,8 +352,8 @@ const std::string& Reel::segment_problem(size_t index) const {
 bool Reel::seek_cursor(size_t index, u64 pos_in_seg, bool jump) const {
     Cursor& c = cursor_;
     if (!jump && c.valid && c.seg == index && c.sample_pos <= pos_in_seg &&
-        pos_in_seg - c.sample_pos <= kIndexStride)
-        return true;   // short forward walk from the current cursor
+        (pos_in_seg - c.sample_pos <= kIndexStride || marks_[index].empty()))
+        return true;   // short forward walk, or a segment with no marks
 
     const std::vector<Mark>& marks = marks_[index];
     if (marks.empty()) return false;
@@ -375,8 +372,9 @@ bool Reel::seek_cursor(size_t index, u64 pos_in_seg, bool jump) const {
     return true;
 }
 
-bool Reel::load_block(Cursor& c, const Segment& s, std::FILE* f, detail::Reader* r) const {
+bool Reel::load_block(Cursor& c, const Segment& s) const {
     if (c.block_off + 5 > s.file_offset + s.file_bytes) return false;
+    detail::Reader* r = reader_.get();
     if (!r->seek(c.block_off)) return false;
     u8 bh[5];
     if (r->read(bh, 5) != 5) return false;
@@ -386,7 +384,6 @@ bool Reel::load_block(Cursor& c, const Segment& s, std::FILE* f, detail::Reader*
     if (c.block_kind != kBlockLiteral && c.block_kind != kBlockSilence) return false;
     if (c.block_remain == 0) return false;
     if (c.sample_pos + c.block_remain > s.sample_count) return false;
-    (void)f;
     return true;
 }
 
@@ -410,7 +407,7 @@ Status Reel::decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) co
     u64 skip = begin_in_seg - c.sample_pos;
     while (skip > 0) {
         if (c.block_remain == 0) {
-            if (!load_block(c, s, file_, &rd)) return Status::FormatError;
+            if (!load_block(c, s)) return Status::FormatError;
         }
         u64 take = skip < u64(c.block_remain) ? skip : u64(c.block_remain);
         if (c.block_kind == kBlockLiteral) c.block_off += take * 2;
@@ -422,7 +419,7 @@ Status Reel::decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) co
     size_t written = 0;
     while (written < count) {
         if (c.block_remain == 0) {
-            if (!load_block(c, s, file_, &rd)) return Status::FormatError;
+            if (!load_block(c, s)) return Status::FormatError;
         }
         u32 take = u32(count - written);
         if (take > c.block_remain) take = c.block_remain;
@@ -449,6 +446,125 @@ Status Reel::decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) co
         written += take;
         c.sample_pos += take;
         c.block_remain -= take;
+    }
+    return Status::Ok;
+}
+
+u64 Reel::segment_begin(size_t index) const {
+    return index < info_.segments.size() ? info_.segments[index].timeline_start : 0;
+}
+
+u64 Reel::segment_end(size_t index) const {
+    return index < info_.segments.size() ? info_.segments[index].timeline_end() : 0;
+}
+
+Status Reel::seek_segment(size_t index, u64 pos_in_seg) const {
+    if (!file_ || index >= info_.segments.size() || !segment_readable(index))
+        return Status::BadArgument;
+    const Segment& s = info_.segments[index];
+    if (pos_in_seg > s.sample_count) return Status::BadArgument;
+    if (pos_in_seg == s.sample_count) {
+        // Anchor exactly at the end: the cursor is valid but exhausted.
+        cursor_.valid = true;
+        cursor_.seg = index;
+        cursor_.sample_pos = s.sample_count;
+        cursor_.block_off = 0;
+        cursor_.block_remain = 0;
+        cursor_.block_kind = 0;
+        return Status::Ok;
+    }
+    if (!seek_cursor(index, pos_in_seg, true)) return Status::FormatError;
+    Cursor& c = cursor_;
+    // Skip from the mark to the requested position.
+    u64 skip = pos_in_seg - c.sample_pos;
+    while (skip > 0) {
+        if (c.block_remain == 0) {
+            if (!load_block(c, s)) return Status::FormatError;
+        }
+        u64 take = skip < u64(c.block_remain) ? skip : u64(c.block_remain);
+        if (c.block_kind == kBlockLiteral) c.block_off += take * 2;
+        c.sample_pos += take;
+        c.block_remain -= u32(take);
+        skip -= take;
+    }
+    return Status::Ok;
+}
+
+u64 Reel::cursor_pos() const { return cursor_.sample_pos; }
+
+// Reports the block the cursor currently sits in.  When the cursor is at a
+// block boundary the header is read lazily.  Unlike a "next" primitive this
+// does not advance; the caller advances with consume().
+bool Reel::next_block(BlockView* out) const {
+    Cursor& c = cursor_;
+    if (!c.valid) return false;
+    const Segment& s = info_.segments[c.seg];
+    if (c.sample_pos >= s.sample_count) return false;
+    if (c.block_remain == 0) {
+        if (!load_block(c, s)) return false;
+    }
+    if (out) {
+        out->pos = c.sample_pos;
+        out->rem = c.block_remain;
+        out->kind = c.block_kind;
+        out->data_off = c.block_off;
+    }
+    return true;
+}
+
+bool Reel::consume(u64 n) const {
+    Cursor& c = cursor_;
+    if (!c.valid || n == 0) return n == 0;
+    if (n > c.block_remain) return false;
+    if (c.block_kind == kBlockLiteral) c.block_off += n * 2;
+    c.sample_pos += n;
+    c.block_remain -= u32(n);
+    return true;
+}
+
+Status Reel::read_literal_span(u64 off, u64 count, i16* out, u32* keys,
+                               std::string* err) const {
+    if (err) err->clear();
+    if (!file_ || (count && !out) || !lit_reader_) {
+        if (err) *err = "reel not open or null output";
+        return Status::BadArgument;
+    }
+    detail::Reader& rd = *lit_reader_;
+    u64 done = 0;
+    if (little_endian_host()) {
+        // Copy the literal bytes directly into the caller's buffer.
+        u8* dst = reinterpret_cast<u8*>(out);
+        while (done < count) {
+            if (!rd.seek(off + done * 2)) {
+                if (err) *err = "seek failed";
+                return Status::IoError;
+            }
+            size_t take = size_t(std::min<u64>(count - done, 1u << 20));
+            if (rd.read(dst + done * 2, take * 2) != take * 2) {
+                if (err) *err = "short read";
+                return Status::IoError;
+            }
+            done += take;
+        }
+    } else {
+        u8 tmp[1024];
+        while (done < count) {
+            u64 take = std::min<u64>(count - done, sizeof(tmp) / 2);
+            if (!rd.seek(off + done * 2)) {
+                if (err) *err = "seek failed";
+                return Status::IoError;
+            }
+            if (rd.read(tmp, take * 2) != take * 2) {
+                if (err) *err = "short read";
+                return Status::IoError;
+            }
+            for (u64 k = 0; k < take; ++k) out[done + k] = rdi16(tmp + k * 2);
+            done += take;
+        }
+    }
+    if (keys) {
+        for (size_t k = 0; k < 16; ++k) keys[k] = 0;
+        for (u64 i = 0; i < count; ++i) keys[i & 15] += u32(u16(out[i]));
     }
     return Status::Ok;
 }

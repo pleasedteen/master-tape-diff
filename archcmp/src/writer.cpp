@@ -4,6 +4,7 @@
 #include "crc32.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -163,13 +164,7 @@ Status ReelWriter::append_silence(u64 n, std::string* err) {
         return st;
     }
     // Silence contributes n * 2 zero bytes to the restored-sound CRC.
-    u8 zeros[1024] = {0};
-    u64 left = n * 2;
-    while (left) {
-        size_t take = size_t(left < sizeof zeros ? left : sizeof zeros);
-        cur_sound_crc_ = crc32_update(cur_sound_crc_, zeros, take);
-        left -= take;
-    }
+    cur_sound_crc_ = crc32_advance_zeros(cur_sound_crc_, n * 2);
     cur_produced_ += n;
     return Status::Ok;
 }

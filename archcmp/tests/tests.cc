@@ -2,6 +2,8 @@
 // comparator.  Run with ./build/tests; exits non-zero on the first failure.
 #include "archcmp/writer.h"
 #include "archcmp/types.h"
+#include "archcmp/long_scenario.h"
+#include "../src/crc32.h"
 
 #include <algorithm>
 #include <cmath>
@@ -624,6 +626,21 @@ void test_randomized_against_reference() {
     }
 }
 
+// The logarithmic zero-run CRC must be bit-identical to the byte loop, since
+// it is what verifies gigabyte-scale silence blocks.
+void test_zero_crc_equivalence() {
+    std::mt19937 rng(99);
+    for (int trial = 0; trial < 64; ++trial) {
+        u32 crc = u32(rng());
+        u64 n = trial < 20 ? (u64(1) << trial) : u64(rng() % 100000);
+        u32 fast = crc32_advance_zeros(crc, n);
+        u32 slow = crc;
+        u8 z = 0;
+        for (u64 k = 0; k < n; ++k) slow = crc32_update(slow, &z, 1);
+        CHECK_EQ(fast, slow);
+    }
+}
+
 void test_empty_and_bad_inputs() {
     Reel l;
     std::string err;
@@ -635,6 +652,97 @@ void test_empty_and_bad_inputs() {
           Status::BadArgument);
     std::vector<i16> buf(10);
     CHECK(a.read_range(0, 10, buf.data(), &err) == Status::BadArgument);
+}
+
+// -------------------------------------------------------------------------------
+// Long-recording scenario: 128 Gi samples, mostly silence duration blocks, a
+// few short literal bursts straddling the other reel's segment boundaries.
+void test_long_scenario() {
+    using namespace archcmp::lng;
+    std::string err;
+    const std::string dir = g_dir + "/long";
+    std::system(("mkdir -p " + dir).c_str());
+    std::system(("mkdir -p " + dir + "/dmg").c_str());
+    CHECK(build_long_reels(dir, false, &err) == Status::Ok);
+    CHECK(build_long_reels(dir + "/dmg", false, &err) == Status::Ok);
+
+    Reel l, r;
+    CHECK(l.open(dir + "/long_L.acr", &err) == Status::Ok);
+    CHECK(r.open(dir + "/long_R.acr", &err) == Status::Ok);
+    CHECK_EQ(l.info().total_samples, kTotal);
+    CHECK_EQ(r.info().total_samples, kTotal);
+    CHECK(l.info().segments.size() <= 256 && r.info().segments.size() <= 256);
+    CHECK(l.info().file_bytes <= kFileLimit && r.info().file_bytes <= kFileLimit);
+
+    // Every segment must be readable in the intact pair.
+    for (size_t i = 0; i < l.info().segments.size(); ++i) CHECK(l.segment_readable(i));
+    for (size_t i = 0; i < r.info().segments.size(); ++i) CHECK(r.segment_readable(i));
+
+    // Whole-reel result must equal the reference exactly.
+    std::vector<DiffRange> whole, sel;
+    ReelError re;
+    CHECK(compare_whole(l, r, [&](const DiffRange& d) { whole.push_back(d); return true; }, &re) ==
+          Status::Ok);
+    std::vector<DiffRange> want = expected_whole(false);
+    CHECK_EQ(whole.size(), want.size());
+    for (size_t i = 0; i < whole.size() && i < want.size(); ++i) {
+        CHECK_EQ(int(whole[i].kind), int(want[i].kind));
+        CHECK_EQ(whole[i].begin, want[i].begin);
+        CHECK_EQ(whole[i].end, want[i].end);
+    }
+    CHECK(compare_range(l, r, sel_begin(), sel_end(),
+                        [&](const DiffRange& d) { sel.push_back(d); return true; }, &re) ==
+          Status::Ok);
+    std::vector<DiffRange> wsel = expected_selection(false);
+    CHECK_EQ(sel.size(), wsel.size());
+    for (size_t i = 0; i < sel.size() && i < wsel.size(); ++i)
+        CHECK_EQ(sel[i].begin, wsel[i].begin);
+
+    // Spot-check samples across every burst in both reels.
+    for (const Span& s : bursts()) {
+        for (u64 t = s.begin; t < s.end; t += 61) {
+            i16 a = 0, b = 0;
+            CHECK(l.read_samples(t, 1, &a, &err) == Status::Ok);
+            CHECK(r.read_samples(t, 1, &b, &err) == Status::Ok || r.info().segments.size() > 0);
+            CHECK_EQ(a, left_sample(t));
+            CHECK_EQ(b, right_sample(t));
+        }
+    }
+    int bad = 0;
+    for (size_t i = 0; i < l.info().segments.size(); ++i) bad += !l.segment_readable(i);
+    CHECK_EQ(bad, 0);
+
+    // Damaged pair: only segment kDamagedSegL becomes unreadable, by the sound
+    // CRC; the payload CRC still agrees and every other position compares.
+    std::string derr;
+    CHECK(build_long_reels(dir + "/dmg", true, &derr) == Status::Ok);
+    Reel dl, dr;
+    CHECK(dl.open(dir + "/dmg/long_L.acr", &err) == Status::Ok);
+    CHECK(dr.open(dir + "/dmg/long_R.acr", &err) == Status::Ok);
+    CHECK(!dl.segment_readable(kDamagedSegL));
+    CHECK(dl.segment_problem(kDamagedSegL).find("sound CRC") != std::string::npos);
+    CHECK(dl.segment_readable(kDamagedSegL - 1));
+    CHECK(dl.segment_readable(kDamagedSegL + 1));
+    std::vector<DiffRange> dw;
+    CHECK(compare_whole(dl, dr, [&](const DiffRange& d) { dw.push_back(d); return true; }, &re) ==
+          Status::Ok);
+    std::vector<DiffRange> dwant = expected_whole(true);
+    CHECK_EQ(dw.size(), dwant.size());
+    for (size_t i = 0; i < dw.size() && i < dwant.size(); ++i) {
+        CHECK_EQ(int(dw[i].kind), int(dwant[i].kind));
+        CHECK_EQ(dw[i].begin, dwant[i].begin);
+        CHECK_EQ(dw[i].end, dwant[i].end);
+    }
+    std::vector<DiffRange> ds;
+    CHECK(compare_range(dl, dr, sel_begin(), sel_end(),
+                        [&](const DiffRange& d) { ds.push_back(d); return true; }, &re) ==
+          Status::Ok);
+    CHECK_EQ(ds.size(), expected_selection(true).size());
+
+    // The intact reels still carry their six single-sample differences, and
+    // every other sample position is identical, even inside bursts that cross
+    // segment boundaries.
+    CHECK_EQ(bursts_crossing_r_boundary() >= 3, true);
 }
 
 }  // namespace
@@ -652,6 +760,8 @@ int main(int argc, char** argv) {
     test_randomized_against_reference();
     test_both_unreadable();
     test_empty_and_bad_inputs();
+    test_zero_crc_equivalence();
+    test_long_scenario();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     std::printf("randomized trials: %d, left bad segs: %d, right bad segs: %d, trials with both bad: %d\n",

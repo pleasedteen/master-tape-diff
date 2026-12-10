@@ -106,7 +106,16 @@ marked unreadable and the rest of the reel still compares.
 6. CRC-32 over the payload bytes matches `payload_crc32`.
 7. CRC-32 over the restored samples matches `sound_crc32`. (For silence
    blocks this covers the restored zero samples, so a silently "shortened"
-   run is caught.)
+   run is caught.) The zero-run contribution is computed with the exact
+   CRC-32 append-zero linear operator, so gigabyte-scale silence is verified
+   in O(log n) matrix applications rather than byte by byte.
+
+Because trust is decided per segment from `flags`, the directory range,
+the payload CRC, the sound CRC and the block structure, a segment that fails
+**only** the restored-sound check is unreadable even though its payload CRC
+still matches. One damaged segment costs only that segment: the other
+segments keep comparing and every sample position outside it is still
+reported normally.
 
 Container-level damage (bad header magic, directory magic/length, a broken
 segment chain, directory outside the file) fails the open. Damage confined

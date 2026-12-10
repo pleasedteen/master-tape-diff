@@ -2,13 +2,13 @@ CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -Iinclude
 LDFLAGS ?=
 
-LIB_SRC := src/reelfile.cpp src/compare.cpp src/writer.cpp
+LIB_SRC := src/reelfile.cpp src/compare.cpp src/writer.cpp src/long_scenario.cpp
 LIB_OBJ := $(LIB_SRC:src/%.cpp=build/%.o)
-TOOLS   := build/reelgen build/reelcmp build/reelinfo build/replay
+TOOLS   := build/reelgen build/reelcmp build/reelinfo build/replay build/reellong
 TEST    := build/tests
 CALLER  := build/caller
 
-.PHONY: all lib tools test demo clean caller
+.PHONY: all lib tools test demo long clean caller
 
 all: lib tools
 
@@ -35,6 +35,9 @@ build/reelinfo: tools/reelinfo.cc build/libarchcmp.a
 build/replay: tools/replay.cc build/libarchcmp.a
 	$(CXX) $(CXXFLAGS) $< build/libarchcmp.a -o $@ $(LDFLAGS)
 
+build/reellong: tools/reellong.cc build/libarchcmp.a
+	$(CXX) $(CXXFLAGS) $< build/libarchcmp.a -o $@ $(LDFLAGS)
+
 build/tests: tests/tests.cc build/libarchcmp.a
 	$(CXX) $(CXXFLAGS) $< build/libarchcmp.a -o $@ $(LDFLAGS)
 
@@ -48,6 +51,9 @@ test: build/tests
 
 demo: tools
 	./demo/run_replay.sh
+
+long: tools
+	./demo/run_long.sh
 
 clean:
 	rm -rf build

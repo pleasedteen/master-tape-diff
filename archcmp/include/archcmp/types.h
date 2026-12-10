@@ -176,6 +176,42 @@ public:
     // partial data consult segment_readable() and read_segment().
     Status read_range(u64 begin, u64 end, i16* out, std::string* err = nullptr) const;
 
+    // Segment boundaries on the timeline (by index, timeline order).  Handy
+    // for callers that report results per segment rather than per range.
+    u64 segment_begin(size_t index) const;
+    u64 segment_end(size_t index) const;
+
+    // Positions the segment cursor.  After a successful call, next_block()
+    // reports the next literal/silence block of `index` at or after the given
+    // in-segment position, clipped to that position.  The block's start
+    // position is available as cursor_pos().
+    Status seek_segment(size_t index, u64 pos_in_seg) const;
+
+    // Block-level cursors, used by the comparator to compare restored samples
+    // without materializing them.  next_block returns false on a malformed
+    // payload; otherwise it fills the current block's remaining length and
+    // kind (1 literal / 2 silence) and the file offset of its remaining
+    // literal bytes.  consume advances the cursor by n samples inside that
+    // block (n <= rem).  These never move the sample cursor used by
+    // read_samples().
+    struct BlockView {
+        u64 pos = 0;      // in-segment position of the block's first sample
+        u64 rem = 0;      // samples remaining in the block from `pos`
+        u8 kind = 0;
+        u64 data_off = 0; // file offset of the first remaining literal sample
+    };
+    bool next_block(BlockView* out) const;
+    bool consume(u64 n) const;
+    u64 cursor_pos() const;
+
+    // Reads `count` restored samples from a literal run starting at file offset
+    // `off` (a BlockView's data_off).  Independent of the block cursor, so the
+    // comparator can stream literal audio while its cursors stay put.  When
+    // `keys` is non-null it must hold 16 little-endian i16 words; samples are
+    // summed modulo 2^32 so callers can prove a long literal run is zero.
+    Status read_literal_span(u64 off, u64 count, i16* out, u32* keys,
+                             std::string* err = nullptr) const;
+
 private:
     friend Status read_segment(const Reel&, size_t, u64, u64, i16*, std::string*);
 
@@ -190,7 +226,6 @@ private:
         u64 block_off = 0;    // file offset of current/pending block header
         u32 block_remain = 0;
         u8 block_kind = 0;
-        bool at_header = true;
     };
 
     std::string path_;
@@ -199,13 +234,13 @@ private:
     std::vector<std::string> problems_;            // "", per segment
     std::vector<std::vector<Mark>> marks_;         // sparse block index
     std::unique_ptr<detail::Reader> reader_;
+    mutable std::unique_ptr<detail::Reader> lit_reader_;  // comparator literal reads
     mutable Cursor cursor_;
 
     std::string verify_payload(size_t index, u64 file_size);
     size_t find_segment(u64 pos) const;
     bool seek_cursor(size_t index, u64 pos_in_seg, bool jump) const;
-    bool load_block(Cursor& c, const Segment& s, std::FILE* f,
-                    detail::Reader* r) const;
+    bool load_block(Cursor& c, const Segment& s) const;
     Status decode_span(size_t index, u64 begin_in_seg, u64 count, i16* out) const;
 };
 
